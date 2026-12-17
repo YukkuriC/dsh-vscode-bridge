@@ -20,8 +20,9 @@
 
 ## Host
 
-- `GET /vscode-bridge/open?url=<encodeURIComponent(url)>`。读取 `url` 查询参数，确认以 `vscode://` 开头后转发。
-- 每个请求先经过 `ctx.connection.requestRejection(req)`。
+- 三个只读路由都通过 `ctx.connection.fetch.register` 注册为 `/api` 通道下的 exact Fetch route（`GET`，`requestBody: 'buffered'`）；准入、来源检查与 owner Peer 校验由 Connection 的 `/api` 桥接完成，handler 不再自行调用已移除的 `requestRejection`。
+- `GET /api/vscode-bridge/open?url=<encodeURIComponent(url)>`。读取 `url` 查询参数，确认以 `vscode://` 开头后转发。
+- `GET /api/vscode-bridge/attach/pending`、`GET /api/vscode-bridge/attach/image?id=<id>` 分别返回待消费队列与图片字节。
 - `spawn('explorer.exe', [url])`，`detached` 且忽略 stdio；环境副本删除 `ELECTRON_RUN_AS_NODE`。
 - 响应：成功 `200`，缺少链接 `400`，交给系统失败 `502`。
 
@@ -29,7 +30,7 @@
 
 - `vscode://` 锚点：在 `document` 捕获阶段拦截普通左键点击，调用 Host 路由。
 - `dsh-resource://` 内链：包装 `ctx.get('sidebarRight')` 的 `openResource` 与 `openResourceIn`。命中开关时把地址解析为绝对路径，拼成 `vscode://file/<path>[:line]` 调用 Host 路由，然后直接返回，不调用原方法。
-- 地址解析：`dsh-resource://file/session/<sessionId>/<path>` 的 path 按会话 header cwd 解析，支持绝对路径、`..`、UNC；`absolute` 作用域按语法去掉前导 `/`。行号取 `options.params.line`。
+- 地址解析：DSH 0.3 的 `dsh-resource://file/session/<sessionId>/<path>` 在 session 目录已知时已把解析后的绝对路径带进地址，直接使用；只有相对路径才按会话 header cwd 解析。支持 `..`、UNC；`absolute` 作用域按语法去掉前导 `/`。行号取 `options.params.line`。
 - 注册占位类型 `vscode-bridge`（`patterns: ['dsh-resource://file/session/**']`，`canOpen` 读开关，无正文），让 dsh-better-sidebar 的文件树把文件交回 `openResource`。
 - 组合键状态：`document` 捕获阶段的 `pointerdown` / `mousedown` / `click` 记录修饰键，2 秒内有效。勾选的按键需同时按住；最后一项不可取消，插件页会显示当前生效的组合键。
 - 开关：`plugins.bundle.config`，key `dsh-vscode-bridge`；总开关、组合键开关、Ctrl / Shift / Alt / Meta。状态存 `localStorage`，即时生效。
@@ -38,7 +39,7 @@
 
 - 外部入口：DSH 的 CLI 子命令不可由插件扩展，因此没有 `dsh attach`。发送方调用 `cli\attach.cmd <路径 | 路径:行号 | 路径:起-止 | URL>`（内部执行 `cli/attach.mjs` → `queueAttach`），或用任意 SQLite 驱动直接向 `attach.sqlite` 插入一行；两种方式都只写队列，不依赖 DSH 进程。
 - 存储：插件目录的 `attach.sqlite`（WAL）。连接开启 `PRAGMA busy_timeout = 5000`，写锁被另一进程占用时等待而不是立刻报 `database is locked`。表 `attach_messages(id, session_id, content, kind, created_at, consumed_at)`；`kind` 为 `text` 或 `image`。
-- 读取：`GET /vscode-bridge/attach/pending` 先比较 `attach.sqlite` 与 `attach.sqlite-wal` 的 `mtimeMs` + `size` 指纹。与上次相同就直接返回空列表，不执行任何 SQLite 语句；变了才取走未消费行并更新指纹。客户端仍按间隔发 HTTP，但空转时不读库。
+- 读取：`GET /api/vscode-bridge/attach/pending` 先比较 `attach.sqlite` 与 `attach.sqlite-wal` 的 `mtimeMs` + `size` 指纹。与上次相同就直接返回空列表，不执行任何 SQLite 语句；变了才取走未消费行并更新指纹。客户端仍按间隔发 HTTP，但空转时不读库。
 - 客户端：在 `conversation.input.dock` 挂载轮询器，间隔取插件页配置（默认 2000 毫秒）。该 slot 在 hero（未发首条消息的新对话）和活跃输入框下都会渲染；`conversation.composer.dock` 在 hero 下不渲染，挂在那里会让新对话永远不轮询。无 Session 的首页不挂轮询器，消息留在队列里，选定工作区后插入。文件路径通过 agent 上下文的 `slash/input-insert-reference` 事件插入为文件引用 chip（可点击的链接），行号并入 chip 名称（`文件:行` 或 `文件:起-止`）。chip 使用插件自己的 `vscode-bridge` 引用来源：隐藏的 `ref` 以 JSON 保存绝对路径和行号，提交时 `codec.serialize` 输出 `@路径:行` / `@路径:起-止`（含空格的路径为 `@"路径":...`），因此 LLM 能看到行号。聊天正文里的文件链接点击时由 `openResource` 包装器剥离行号后缀，打开文件并跳到起始行。HTTP(S) 地址按文本插入。插入被拒绝时保留到下一轮重试。
 - 序列化示例：`D:\项目\extension.js:10-14` → chip `extension.js:10-14`，LLM 文本 `@D:\项目\extension.js:10-14`；含空格路径 → `@"D:\项目\my file.js":10-14`。
 - 图片：`link` 模式按文件引用 chip 插入；`attachment` 模式取回图片字节，构造 `File` 并以 `paste` 事件投给输入框编辑器，走正常的附件上传与卡片流程。
